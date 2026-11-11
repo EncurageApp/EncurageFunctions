@@ -40,6 +40,11 @@ import {
   prescriptionDoseKey,
   terminalSettlementAt,
 } from "./occurrence";
+import {
+  buildPushMessage,
+  clearFailedPushRegistration,
+  isPushEnabled,
+} from "../pushNotificationPayload";
 
 const BATCH_SIZE = 500;
 const EVENT_CONCURRENCY = 25;
@@ -681,35 +686,25 @@ async function sendToRecipient(
     return;
   }
 
-  const tokenRef = getDb().ref(`users/${recipient.uid}/pushToken`);
-  const tokenSnapshot = await tokenRef.once("value");
-  if (!tokenSnapshot.exists()) {
+  const userRef = getDb().ref(`users/${recipient.uid}`);
+  const userSnapshot = await userRef.once("value");
+  const currentUser = userSnapshot.val();
+  if (!userSnapshot.exists() || !currentUser?.pushToken) {
     await updateAttempt(attemptId, {status: "no_token", completedAt: Date.now()});
     await getDb().ref(`notification_v2_jobs/${attemptId}`).remove();
     return;
   }
+  if (!isPushEnabled(currentUser)) {
+    await updateAttempt(attemptId, {status: "disabled", completedAt: Date.now()});
+    await getDb().ref(`notification_v2_jobs/${attemptId}`).remove();
+    return;
+  }
 
+  const token = String(currentUser.pushToken);
   try {
-    const messageId = await admin.messaging().send({
-      token: tokenSnapshot.val(),
-      notification: {title: "Encurage", body},
-      data,
-      android: {
-        priority: "high",
-        collapseKey: data.eventId || "default",
-        notification: {sound: "default", channelId: "dose_reminders"},
-      },
-      apns: {
-        headers: {"apns-priority": "10"},
-        payload: {
-          aps: {
-            sound: "default",
-            "content-available": 1,
-            "thread-id": data.eventId || "default",
-          },
-        },
-      },
-    });
+    const messageId = await admin.messaging().send(
+      buildPushMessage({token, recipient: currentUser, body, data})
+    );
     await updateAttempt(attemptId, {
       status: "accepted",
       messageId,
@@ -719,7 +714,9 @@ async function sendToRecipient(
   } catch (error: any) {
     const code = error?.errorInfo?.code || error?.code || "unknown";
     if (code === "messaging/registration-token-not-registered") {
-      await tokenRef.remove();
+      await userRef.transaction((current) =>
+        clearFailedPushRegistration(current, token)
+      );
       await updateAttempt(attemptId, {status: "stale_token", code, completedAt: Date.now()});
       await getDb().ref(`notification_v2_jobs/${attemptId}`).remove();
       return;

@@ -18,6 +18,11 @@ import { getJournalInsightsPayload } from "./journalInsights";
 import { getMedicationInsightsPayload } from "./medicationInsights";
 import { getNotificationV2Route } from "./notificationsV2/routing";
 import { normalizeSnoozeInterval } from "./notificationTiming";
+import {
+  buildPushMessage,
+  clearFailedPushRegistration,
+  isPushEnabled,
+} from "./pushNotificationPayload";
 
 export {
   checkEventDosesV2Cron,
@@ -1269,61 +1274,30 @@ async function sendPushNotificationsToUser(
   payload: string,
   data?: any
 ) {
-  const pushTokensRef = db.ref(`/users/${userId}/pushToken`);
+  const userRef = db.ref(`/users/${userId}`);
+  let attemptedToken: string | null = null;
   try {
-    const snapshot = await pushTokensRef.once("value");
-    if (!snapshot.exists()) {
+    const snapshot = await userRef.once("value");
+    const recipient = snapshot.val();
+    if (!snapshot.exists() || !recipient?.pushToken) {
       logger.log(
         `No push token found for user ${userId}. Cannot send notification.`
       );
       return `No push token found for user ${userId}. Cannot send notification.`;
     }
-
-    const recipientPushToken = snapshot.val();
-    const threadId = data?.eventId;
-
-    const androidConfig: admin.messaging.AndroidConfig = {
-      priority: "high",
-      collapseKey: threadId || "default",
-      notification: {
-        sound: "default",
-        channelId: "dose_reminders",
-      },
-    };
-
-    const iosConfig: admin.messaging.ApnsConfig = {
-      headers: { "apns-priority": "10" },
-      payload: {
-        aps: {
-          sound: "default",
-          "content-available": 1,
-          "thread-id": threadId || "default",
-        },
-      },
-    };
-
-    // Convert data values to strings and skip null/undefined values
-
-    const stringData: Record<string, string> = {};
-    if (data) {
-      Object.keys(data).forEach((key) => {
-        const value = data[key];
-        if (value !== null && value !== undefined) {
-          stringData[key] = String(value);
-        }
-      });
+    if (!isPushEnabled(recipient)) {
+      logger.log(`Push notifications are disabled for user ${userId}.`);
+      return `Push notifications are disabled for user ${userId}.`;
     }
 
-    const message: admin.messaging.Message = {
+    const recipientPushToken = String(recipient.pushToken);
+    attemptedToken = recipientPushToken;
+    const message = buildPushMessage({
       token: recipientPushToken,
-      notification: {
-        title: "Encurage",
-        body: payload,
-      },
-      data: stringData,
-      android: androidConfig,
-      apns: iosConfig,
-    };
+      recipient,
+      body: payload,
+      data,
+    });
 
     const response = await admin.messaging().send(message);
     // logger.log(`Successfully sent message:`, response);
@@ -1333,7 +1307,9 @@ async function sendPushNotificationsToUser(
       error.errorInfo?.code === "messaging/registration-token-not-registered"
     ) {
       logger.error(`Token not registered for user ${userId}. Removing token.`);
-      await pushTokensRef.remove();
+      await userRef.transaction((current) =>
+        clearFailedPushRegistration(current, attemptedToken || "")
+      );
     }
     logger.error(`Error sending push notification for user ${userId}`, error);
     throw error;
